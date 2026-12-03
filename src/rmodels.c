@@ -1466,9 +1466,11 @@ void DrawMesh(Mesh mesh, Material material, Matrix transform)
 
     rlEnableTexture(material.maps[MATERIAL_MAP_DIFFUSE].texture.id);
 
-    rlEnableStatePointer(GL_VERTEX_ARRAY, mesh.vertices);
+    // overproof: draw the skinned result when there is one (stock GL 1.1
+    // path always drew the rest pose)
+    rlEnableStatePointer(GL_VERTEX_ARRAY, (mesh.animVertices != NULL)? mesh.animVertices : mesh.vertices);
     rlEnableStatePointer(GL_TEXTURE_COORD_ARRAY, mesh.texcoords);
-    rlEnableStatePointer(GL_NORMAL_ARRAY, mesh.normals);
+    rlEnableStatePointer(GL_NORMAL_ARRAY, (mesh.animNormals != NULL)? mesh.animNormals : mesh.normals);
     rlEnableStatePointer(GL_COLOR_ARRAY, mesh.colors);
 
     rlPushMatrix();
@@ -1963,8 +1965,15 @@ void DrawMeshInstanced(Mesh mesh, Material material, const Matrix *transforms, i
 }
 
 // Unload mesh from memory (RAM and VRAM)
+#if defined(PLATFORM_DREAMCAST)
+static void FreeSkinGroups(const unsigned char *boneIds);   // sh4zam skinning, below
+#endif
+
 void UnloadMesh(Mesh mesh)
 {
+#if defined(PLATFORM_DREAMCAST)
+    FreeSkinGroups(mesh.boneIds);
+#endif
     // Unload rlgl mesh vboId data
     rlUnloadVertexArray(mesh.vaoId);
 
@@ -2362,6 +2371,139 @@ void UpdateModelAnimationBones(Model model, ModelAnimation anim, int frame)
     }
 }
 
+#if defined(PLATFORM_DREAMCAST)
+//----------------------------------------------------------------------------------
+// Dreamcast: skinning with sh4zam (https://github.com/gyrovorbis/sh4zam)
+//
+// The generic loop below transforms each vertex by up to 4 bone matrices in
+// scalar C. Here the work is grouped by bone instead: each bone's matrix is
+// loaded into the SH4's XMTRX once, then every vertex that bone moves goes
+// through a single ftrv (4x4 matrix * vector) and is accumulated by weight.
+// Normals reuse the same matrix with w = 0, so they no longer pick up the
+// bone's translation.
+//
+// The groups are built from the mesh's bone ids/weights on first use and
+// freed with the mesh.
+//----------------------------------------------------------------------------------
+#include <sh4zam/shz_sh4zam.h>
+
+typedef struct {
+    int vertex;     // index into the x,y,z float arrays (vertex*3)
+    float weight;
+} SkinRef;
+
+typedef struct {
+    const unsigned char *boneIds;   // the mesh this belongs to
+    int boneCount;
+    int *start;                     // boneCount + 1 offsets into refs
+    SkinRef *refs;
+} SkinGroups;
+
+#define SKIN_GROUPS_MAX 64
+static SkinGroups skinGroups[SKIN_GROUPS_MAX] = { 0 };
+
+static SkinGroups *GetSkinGroups(const Mesh *mesh)
+{
+    SkinGroups *slot = NULL;
+    for (int i = 0; i < SKIN_GROUPS_MAX; i++)
+    {
+        if (skinGroups[i].boneIds == mesh->boneIds) return &skinGroups[i];
+        if ((slot == NULL) && (skinGroups[i].boneIds == NULL)) slot = &skinGroups[i];
+    }
+    if (slot == NULL) return NULL;      // full: caller uses the generic path
+
+    int bones = mesh->boneCount;
+    int *start = (int *)RL_CALLOC(bones + 1, sizeof(int));
+    int total = 0;
+
+    for (int i = 0; i < mesh->vertexCount*4; i++)
+    {
+        if ((mesh->boneWeights[i] != 0.0f) && (mesh->boneIds[i] < bones))
+        {
+            start[mesh->boneIds[i] + 1]++;
+            total++;
+        }
+    }
+    for (int b = 0; b < bones; b++) start[b + 1] += start[b];
+
+    SkinRef *refs = (SkinRef *)RL_MALLOC(total*sizeof(SkinRef));
+    int *cursor = (int *)RL_MALLOC(bones*sizeof(int));
+    memcpy(cursor, start, bones*sizeof(int));
+
+    for (int i = 0; i < mesh->vertexCount*4; i++)
+    {
+        if ((mesh->boneWeights[i] != 0.0f) && (mesh->boneIds[i] < bones))
+        {
+            refs[cursor[mesh->boneIds[i]]++] = (SkinRef){ (i/4)*3, mesh->boneWeights[i] };
+        }
+    }
+    RL_FREE(cursor);
+
+    *slot = (SkinGroups){ mesh->boneIds, bones, start, refs };
+    TRACELOG(LOG_INFO, "MODEL: sh4zam skinning, %i vertices, %i bones, %i weights", mesh->vertexCount, bones, total);
+    return slot;
+}
+
+static void FreeSkinGroups(const unsigned char *boneIds)
+{
+    if (boneIds == NULL) return;
+    for (int i = 0; i < SKIN_GROUPS_MAX; i++)
+    {
+        if (skinGroups[i].boneIds == boneIds)
+        {
+            RL_FREE(skinGroups[i].start);
+            RL_FREE(skinGroups[i].refs);
+            skinGroups[i] = (SkinGroups){ 0 };
+        }
+    }
+}
+
+// false if the mesh couldn't get skin groups (use the generic path)
+static bool SkinMeshSh4zam(Mesh mesh)
+{
+    SkinGroups *groups = GetSkinGroups(&mesh);
+    if (groups == NULL) return false;
+
+    const float *vertices = mesh.vertices;
+    const float *normals = mesh.normals;
+    float *outVertices = mesh.animVertices;
+    float *outNormals = (normals != NULL)? mesh.animNormals : NULL;
+
+    memset(outVertices, 0, mesh.vertexCount*3*sizeof(float));
+    if (outNormals != NULL) memset(outNormals, 0, mesh.vertexCount*3*sizeof(float));
+
+    for (int b = 0; b < groups->boneCount; b++)
+    {
+        const SkinRef *ref = &groups->refs[groups->start[b]];
+        const SkinRef *end = &groups->refs[groups->start[b + 1]];
+        if (ref == end) continue;
+
+        // raylib's Matrix is stored row by row; XMTRX wants columns
+        shz_xmtrx_load_transpose_unaligned_4x4((const float *)&mesh.boneMatrices[b]);
+
+        for (; ref < end; ref++)
+        {
+            const int v = ref->vertex;
+            const float w = ref->weight;
+
+            shz_vec3_t p = shz_xmtrx_transform_point3(shz_vec3_init(vertices[v], vertices[v + 1], vertices[v + 2]));
+            outVertices[v] += p.x*w;
+            outVertices[v + 1] += p.y*w;
+            outVertices[v + 2] += p.z*w;
+
+            if (outNormals != NULL)
+            {
+                shz_vec3_t n = shz_xmtrx_transform_vec3(shz_vec3_init(normals[v], normals[v + 1], normals[v + 2]));
+                outNormals[v] += n.x*w;
+                outNormals[v + 1] += n.y*w;
+                outNormals[v + 2] += n.z*w;
+            }
+        }
+    }
+    return true;
+}
+#endif  // PLATFORM_DREAMCAST
+
 // at least 2x speed up vs the old method 
 // Update model animated vertex data (positions and normals) for a given frame
 // NOTE: Updated data is uploaded to GPU
@@ -2371,6 +2513,14 @@ void UpdateModelAnimation(Model model, ModelAnimation anim, int frame)
     for (int m = 0; m < model.meshCount; m++)
     {
         Mesh mesh = model.meshes[m];
+#if defined(PLATFORM_DREAMCAST)
+        if ((mesh.boneIds != NULL) && (mesh.boneWeights != NULL) && (mesh.animVertices != NULL) && SkinMeshSh4zam(mesh))
+        {
+            rlUpdateVertexBuffer(mesh.vboId[0], mesh.animVertices, mesh.vertexCount*3*sizeof(float), 0); // Update vertex position
+            rlUpdateVertexBuffer(mesh.vboId[2], mesh.animNormals, mesh.vertexCount*3*sizeof(float), 0);  // Update vertex normals
+            continue;
+        }
+#endif
         Vector3 animVertex = { 0 };
         Vector3 animNormal = { 0 };
         int boneId = 0;
