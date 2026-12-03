@@ -2324,6 +2324,49 @@ ModelAnimation *LoadModelAnimations(const char *fileName, int *animCount)
     return animations;
 }
 
+#if defined(PLATFORM_DREAMCAST)
+#include <sh4zam/shz_sh4zam.h>
+
+// Dreamcast: one bone's matrix, the same as the generic code below gives, for
+// less work. The generic code builds a rotation, a translation and a scale
+// matrix and multiplies them (two 4x4 multiplies, ~130 multiplications); here
+// the rotation comes from the quaternion and the scale and translation are
+// written straight into it. Quaternion maths with sh4zam.
+static void BoneMatrixSh4zam(const Transform *bind, const Transform *pose, Matrix *out)
+{
+    shz_quat_t inRotation = shz_quat_init(bind->rotation.w, bind->rotation.x, bind->rotation.y, bind->rotation.z);
+    shz_quat_t outRotation = shz_quat_init(pose->rotation.w, pose->rotation.x, pose->rotation.y, pose->rotation.z);
+
+    // undo the bind pose: inverse rotation, inverse translation, inverse scale
+    shz_quat_t invRotation = shz_quat_inv(inRotation);
+    shz_vec3_t invTranslation = shz_quat_transform_vec3(invRotation,
+        shz_vec3_init(-bind->translation.x, -bind->translation.y, -bind->translation.z));
+
+    // then apply this frame's pose
+    shz_vec3_t t = shz_quat_transform_vec3(outRotation, shz_vec3_init(
+        pose->scale.x*invTranslation.x, pose->scale.y*invTranslation.y, pose->scale.z*invTranslation.z));
+    t.x += pose->translation.x;
+    t.y += pose->translation.y;
+    t.z += pose->translation.z;
+    shz_quat_t q = shz_quat_mult(outRotation, invRotation);
+    float sx = pose->scale.x*shz_invf(bind->scale.x);
+    float sy = pose->scale.y*shz_invf(bind->scale.y);
+    float sz = pose->scale.z*shz_invf(bind->scale.z);
+
+    // rotation (QuaternionToMatrix's formula), then translation, then scale:
+    // the order MatrixMultiply(MatrixMultiply(R, T), S) applies them in, so
+    // the scale also scales the translation
+    float xx = q.x*q.x, yy = q.y*q.y, zz = q.z*q.z;
+    float xy = q.x*q.y, xz = q.x*q.z, yz = q.y*q.z;
+    float wx = q.w*q.x, wy = q.w*q.y, wz = q.w*q.z;
+
+    out->m0 = sx*(1.0f - 2.0f*(yy + zz)); out->m4 = sx*2.0f*(xy - wz);          out->m8 = sx*2.0f*(xz + wy);           out->m12 = sx*t.x;
+    out->m1 = sy*2.0f*(xy + wz);          out->m5 = sy*(1.0f - 2.0f*(xx + zz)); out->m9 = sy*2.0f*(yz - wx);           out->m13 = sy*t.y;
+    out->m2 = sz*2.0f*(xz - wy);          out->m6 = sz*2.0f*(yz + wx);          out->m10 = sz*(1.0f - 2.0f*(xx + yy)); out->m14 = sz*t.z;
+    out->m3 = 0.0f;                       out->m7 = 0.0f;                       out->m11 = 0.0f;                       out->m15 = 1.0f;
+}
+#endif
+
 // Update model animated bones transform matrices for a given frame
 // NOTE: Updated data is not uploaded to GPU but kept at model.meshes[i].boneMatrices[boneId],
 // to be uploaded to shader at drawing, in case GPU skinning is enabled
@@ -2332,6 +2375,26 @@ void UpdateModelAnimationBones(Model model, ModelAnimation anim, int frame)
     if ((anim.frameCount > 0) && (anim.bones != NULL) && (anim.framePoses != NULL))
     {
         if (frame >= anim.frameCount) frame = frame%anim.frameCount;
+
+#if defined(PLATFORM_DREAMCAST)
+        // every mesh gets the same matrices: work them out once, copy to the rest
+        Matrix *first = NULL;
+        for (int i = 0; i < model.meshCount; i++)
+        {
+            Matrix *boneMatrices = model.meshes[i].boneMatrices;
+            if (boneMatrices == NULL) continue;
+            assert(model.meshes[i].boneCount == anim.boneCount);
+
+            if (first != NULL) memcpy(boneMatrices, first, anim.boneCount*sizeof(Matrix));
+            else
+            {
+                for (int boneId = 0; boneId < anim.boneCount; boneId++)
+                    BoneMatrixSh4zam(&model.bindPose[boneId], &anim.framePoses[frame][boneId], &boneMatrices[boneId]);
+                first = boneMatrices;
+            }
+        }
+        return;
+#endif
 
         for (int i = 0; i < model.meshCount; i++)
         {
